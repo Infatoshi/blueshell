@@ -1,0 +1,24 @@
+# build outputs
+build/
+cuda/build/
+verify
+cuda/mkw_bench
+cuda/mkw_search
+
+# local data (never commit game files or traces derived from them)
+oracle/
+samples/
+data/
+results/
+*.mkbin
+*.rkg
+*.krkg
+*.wbfs
+*.iso
+*.szs
+*.bin
+*.mp4
+
+# python
+__pycache__/
+*.pyc

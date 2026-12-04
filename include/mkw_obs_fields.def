@@ -1,0 +1,86 @@
+/* RMCE01 (NTSC-U) observation fields, in Dolphin MemoryWatcher syntax.
+ *
+ * 48 rows, in the order of the MKW_F_* word indices used by the oracle
+ * tapes, verify.c, and tools/demos/. Each chain is read the way Dolphin's
+ * MemoryWatcher reads a Locations.txt line: the first token is a fixed
+ * address; every later token is an offset added to the 32-bit pointer read
+ * at the previous step; the value is the 32-bit word read at the end. The
+ * word is kept raw (big-endian guest word as a host integer).
+ *
+ * Tags: [M] validated against a live Dolphin RMCE01 process.
+ *       [D] class layouts from the community decomp (RaceManagerPlayer,
+ *           KartMove, KartState) on the same root chains.
+ *       [R] located by RAM diffing (two runs identical except one L press).
+ * All 48 words are matched bit-for-bit by the simulator on the oracle tapes.
+ *
+ * Roots (fixed RMCE01 addresses):
+ *   809B8F70 System::RaceManager::spInstance  (StaticR .bss + 0x50)
+ *   809BD110 KartObjectManager (PlayerHolder) (StaticR .bss + 0x41F0)
+ *   809BEE20 item director (Item::ItemDirector, PAL 0x809C3618)
+ *            (StaticR .bss + 0x5F00)
+ * Chains through the player:
+ *   809B8F70 C 0      RaceManager->players[0] = RaceManagerPlayer
+ *   809BD110 20 0 0   KartObjectManager->objects[0]->PlayerPointers
+ *     +0x04 KartState (PlayerSub1c), +0x28 KartMove (PlayerSub10),
+ *     +0x08 PlayerGraphics -> +0x90 -> +0x04 KartDynamics (PlayerPhysics)
+ */
+
+/* ---- race state ---- */
+MK_OBS_FIELD(RACE_TIMER, "race_timer", "809B8F70 20")          /* [M] u32, frames since countdown start */
+MK_OBS_FIELD(STAGE, "stage", "809B8F70 28")                    /* [M] u32, 0 intro 1 countdown 2 race 3 finished */
+MK_OBS_FIELD(PLAYER_FRAME, "player_frame", "809B8F70 C 0 2C")  /* [M] u32 RaceManagerPlayer::frameCounter */
+MK_OBS_FIELD(CHECKPOINT_WORD, "checkpoint_word", "809B8F70 C 0 8") /* [M] low u16 = checkpointId (+0xA) */
+MK_OBS_FIELD(LAP_WORD, "lap_word", "809B8F70 C 0 24")          /* [M] hi s16 currentLap, byte2 maxLap, byte3 currentKcp */
+MK_OBS_FIELD(RACE_COMPLETION, "race_completion", "809B8F70 C 0 C")     /* [D] f32, lap + fraction of lap (0.998 at the countdown) */
+MK_OBS_FIELD(RACE_COMPLETION_MAX, "race_completion_max", "809B8F70 C 0 10") /* [D] f32, max so far */
+MK_OBS_FIELD(LAP_COMPLETION, "lap_completion", "809B8F70 C 0 1C")      /* [D] f32 */
+MK_OBS_FIELD(POSITION_WORD, "position_word", "809B8F70 C 0 20") /* [D] byte0 position, byte1 respawn */
+MK_OBS_FIELD(KCP_WORD, "kcp_word", "809B8F70 C 0 28")          /* [D] byte0 maxKcp */
+MK_OBS_FIELD(RMP_FLAGS, "rmp_flags", "809B8F70 C 0 38")        /* [D] 1 in race, 2 finished, 4 wrong way */
+
+/* ---- input as the game sees it ---- */
+MK_OBS_FIELD(INPUT_WORD, "input_word", "809B8F70 C 0 48 2C")   /* [M] hi u16 mButtons (1 accel 2 brake 4 item 8 drift) */
+MK_OBS_FIELD(STICK_X, "stick_x", "809B8F70 C 0 48 30")         /* [M] f32 -1..1 (15 levels) */
+MK_OBS_FIELD(STICK_Y, "stick_y", "809B8F70 C 0 48 34")         /* [M] f32 */
+
+/* ---- kart dynamics ---- */
+MK_OBS_FIELD(POS_X, "pos_x", "809BD110 20 0 0 8 90 4 68")      /* [M] f32 world */
+MK_OBS_FIELD(POS_Y, "pos_y", "809BD110 20 0 0 8 90 4 6C")      /* [M] */
+MK_OBS_FIELD(POS_Z, "pos_z", "809BD110 20 0 0 8 90 4 70")      /* [M] */
+MK_OBS_FIELD(VEL_X, "vel_x", "809BD110 20 0 0 8 90 4 D4")      /* [M] f32 world, per frame */
+MK_OBS_FIELD(VEL_Y, "vel_y", "809BD110 20 0 0 8 90 4 D8")      /* [M] */
+MK_OBS_FIELD(VEL_Z, "vel_z", "809BD110 20 0 0 8 90 4 DC")      /* [M] */
+MK_OBS_FIELD(ROT_X, "rot_x", "809BD110 20 0 0 8 90 4 100")     /* [M] f32 quaternion x,y,z,w */
+MK_OBS_FIELD(ROT_Y, "rot_y", "809BD110 20 0 0 8 90 4 104")     /* [M] */
+MK_OBS_FIELD(ROT_Z, "rot_z", "809BD110 20 0 0 8 90 4 108")     /* [M] */
+MK_OBS_FIELD(ROT_W, "rot_w", "809BD110 20 0 0 8 90 4 10C")     /* [M] */
+MK_OBS_FIELD(SPEED, "speed", "809BD110 20 0 0 28 20")          /* [M] f32 KartMove::mSpeed */
+
+/* ---- KartMove (PlayerSub10) ---- */
+MK_OBS_FIELD(SOFT_SPEED_LIMIT, "soft_speed_limit", "809BD110 20 0 0 28 18") /* [D] f32 */
+MK_OBS_FIELD(DIR_X, "dir_x", "809BD110 20 0 0 28 5C")          /* [D] f32 facing direction */
+MK_OBS_FIELD(DIR_Y, "dir_y", "809BD110 20 0 0 28 60")          /* [D] */
+MK_OBS_FIELD(DIR_Z, "dir_z", "809BD110 20 0 0 28 64")          /* [D] */
+MK_OBS_FIELD(OUTSIDE_DRIFT_ANGLE, "outside_drift_angle", "809BD110 20 0 0 28 9C") /* [M] f32 deg */
+MK_OBS_FIELD(SPEED_RATIO_CAPPED, "speed_ratio_capped", "809BD110 20 0 0 28 B0")   /* [D] f32 0..1 */
+MK_OBS_FIELD(KCL_SPEED_FACTOR, "kcl_speed_factor", "809BD110 20 0 0 28 B8")       /* [D] f32, <1 off-road */
+MK_OBS_FIELD(HOP_STICK_X, "hop_stick_x", "809BD110 20 0 0 28 CC") /* [M] s32 -1/0/1 */
+MK_OBS_FIELD(HOP_FRAME, "hop_frame", "809BD110 20 0 0 28 D0")  /* [D] s32 */
+MK_OBS_FIELD(DRIFT_WORD, "drift_word", "809BD110 20 0 0 28 FC") /* [M] hi s16 driftState, lo s16 mtCharge */
+MK_OBS_FIELD(SMT_WORD, "smt_word", "809BD110 20 0 0 28 100")   /* [D] hi s16 smtCharge, lo s16 mtBoost */
+MK_OBS_FIELD(BOOST_MT_WORD, "boost_mt_word", "809BD110 20 0 0 28 10C")             /* [M] */
+MK_OBS_FIELD(BOOST_MUSHROOM_WORD, "boost_mushroom_word", "809BD110 20 0 0 28 110") /* [M] */
+MK_OBS_FIELD(BOOST_TRICK_WORD, "boost_trick_word", "809BD110 20 0 0 28 114")       /* [M] */
+MK_OBS_FIELD(BOOST_TYPES_WORD, "boost_types_word", "809BD110 20 0 0 28 118")       /* [M] */
+
+/* ---- KartState (PlayerSub1c) ---- */
+MK_OBS_FIELD(STATE0, "ground_flags", "809BD110 20 0 0 4 4")    /* [M] bitfield0, bit 18 ground */
+MK_OBS_FIELD(STATE1, "state1", "809BD110 20 0 0 4 8")          /* [D] bitfield1 */
+MK_OBS_FIELD(STATE2, "state2", "809BD110 20 0 0 4 C")          /* [D] bitfield2 */
+MK_OBS_FIELD(STATE3, "state3", "809BD110 20 0 0 4 10")         /* [D] bitfield3, bit 8 start-boost charge */
+MK_OBS_FIELD(AIRTIME, "airtime", "809BD110 20 0 0 4 1C")       /* [D] u32 frames */
+MK_OBS_FIELD(START_BOOST_CHARGE, "start_boost_charge", "809BD110 20 0 0 4 9C") /* [D] f32 */
+
+/* ---- item (Time Trial: triple mushroom) ---- */
+MK_OBS_FIELD(ITEM_ID, "item_id", "809BEE20 14 8C")       /* [R] s32, 5 = triple mushroom at the start */
+MK_OBS_FIELD(ITEM_COUNT, "item_count", "809BEE20 14 90") /* [R] s32, 3 -> 2 -> 1 -> 0 per L press */
