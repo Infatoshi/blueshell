@@ -4,6 +4,11 @@ Mario Kart Wii's Time Trial physics rewritten in C11 and CUDA, exact against the
 collision, KMP checkpoints and the course objects that touch the kart all run in one flat, pointer-free struct per kart
 (`sizeof(MkwKart)` = 7,720 bytes, zero allocations per step), and the same source compiles for the CPU and the GPU.
 
+<p align="center">
+  <img src="docs/demo.gif" width="960" alt="One 6.6 MB blind policy trained purely in blueshell driving four unseen courses on four unseen vehicles across all three Mario Kart Wii physics classes live in Dolphin">
+</p>
+<p align="center"><i>One 6.6 MB blind policy trained only in blueshell, dropped cold into live Dolphin on four unseen courses and four unseen vehicles spanning all three physics classes (outside kart, light inside bike, auto bike, medium inside bike). Still: <a href="docs/demo.png">docs/demo.png</a>.</i></p>
+
 - **Exact.** All 56 reference ghosts across all 32 retail courses replay with every one of 48 game-state words equal to
   the real game, every frame: 346,967 of 346,967 frames at 0 ULP. The eight hand-recorded oracle tapes match too
   (16,289 of 16,289 frames).
