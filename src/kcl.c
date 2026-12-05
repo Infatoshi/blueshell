@@ -18,8 +18,14 @@
 static __device__ uint32_t s_kcl_race_timer_dev = 0;
 static __device__ uint32_t s_kcl_player_frame_dev = 0;
 #endif
-static uint32_t s_kcl_race_timer_host = 0;
-static uint32_t s_kcl_player_frame_host = 0;
+/* Thread-local so independent races can be stepped from OpenMP threads. */
+#if defined(__cplusplus)
+#define MKW_HOST_TLS thread_local
+#else
+#define MKW_HOST_TLS _Thread_local
+#endif
+static MKW_HOST_TLS uint32_t s_kcl_race_timer_host = 0;
+static MKW_HOST_TLS uint32_t s_kcl_player_frame_host = 0;
 
 MK_HD void mkw_kcl_set_time(uint32_t race_timer, uint32_t player_frame) {
 #ifdef __CUDA_ARCH__
@@ -45,6 +51,41 @@ MK_HD static inline uint32_t kcl_get_player_frame(void) {
 #else
     return s_kcl_player_frame_host;
 #endif
+}
+
+/* Closed forms of two per-frame object state machines that used to be
+ * replayed with a loop of player_frame iterations on every collision query
+ * (O(race time) per query, which made long races on Toad's Factory slow).
+ * Both are exact: tools/check_kcl_osc.c compares them with the original
+ * loops exhaustively.
+ *
+ * Oscillator with a dwell at period/2 (GOBJ 0x1f5), original loop:
+ *   for each step: if (wait == 0) ++osc;  if (osc == period/2) ++wait;
+ *                  if (wait > wait_dur) wait = 0;  if (osc > period) osc = 0;
+ * From (0, 0) the cycle has length period + 1 + wait_dur: osc = r below
+ * period/2, holds period/2 for wait_dur + 1 steps, then osc = r - wait_dur. */
+MK_HD uint32_t mkw_kcl_osc_after(uint32_t period, uint32_t wait_dur, uint32_t osc0, uint32_t steps) {
+    uint64_t h = period / 2u, d = wait_dur;
+    uint64_t len = (uint64_t)period + 1u + d;
+    uint64_t r;
+    if (steps == 0u) return osc0;
+    if (osc0 > period) {
+        r = (uint64_t)(steps - 1u) % len; /* first step wraps osc to 0 */
+    } else {
+        uint64_t r0 = (osc0 < h) ? osc0 : ((osc0 == h) ? h + d : (uint64_t)osc0 + d);
+        r = (r0 + steps) % len;
+    }
+    if (r < h) return (uint32_t)r;
+    if (r <= h + d) return (uint32_t)h;
+    return (uint32_t)(r - d);
+}
+
+/* Wrapping counter (GOBJ 0x1fb): each step `if (c++ > per) c = 0`. */
+MK_HD uint32_t mkw_kcl_wrap_after(uint32_t per, uint32_t c0, uint32_t steps) {
+    uint64_t len = (uint64_t)per + 2u;
+    if (steps == 0u) return c0;
+    if ((uint64_t)c0 > (uint64_t)per + 1u) return (uint32_t)((uint64_t)(steps - 1u) % len);
+    return (uint32_t)(((uint64_t)c0 + steps) % len);
 }
 
 MK_HD static inline uint16_t kcl_le16(const uint8_t *p) {
@@ -1338,15 +1379,8 @@ MK_HD static void kcl_check_sphere_full_push_bbox(const MkwKcl *kcl, MkwVec3 pos
                 uint32_t wait_dur = (uint32_t)g->settings[4];
                 float osc_amp = (float)g->settings[1];
                 float ang_freq = (2.0f * KCL_F_PI) / (float)period;
-                uint32_t osc_f = (uint32_t)g->settings[3];
-                uint32_t wait_f = 0u;
                 uint32_t steps = (pf > 0u) ? (pf - 1u) : 0u;
-                for (uint32_t step = 0; step < steps; ++step) {
-                    if (wait_f == 0u) ++osc_f;
-                    if (osc_f == period / 2u) ++wait_f;
-                    if (wait_f > wait_dur) wait_f = 0u;
-                    if (osc_f > period) osc_f = 0u;
-                }
+                uint32_t osc_f = mkw_kcl_osc_after(period, wait_dur, (uint32_t)g->settings[3], steps);
                 float ny = g->pos.y + osc_amp * (mkw_cosf(ang_freq * (float)osc_f) + 1.0f) * 0.5f;
                 gcenter.y += (ny - gpos.y);
                 gpos.y = ny;
@@ -1561,11 +1595,8 @@ MK_HD static void kcl_check_sphere_full_push_bbox(const MkwKcl *kcl, MkwVec3 pos
                 uint32_t steps = (pf > 0u) ? (pf - 1u) : 0u;
                 uint32_t x_per = (g->settings[1] > 2u) ? (uint32_t)g->settings[1] : 2u;
                 uint32_t y_per = (g->settings[4] > 2u) ? (uint32_t)g->settings[4] : 2u;
-                uint32_t xt = g->settings[3], yt = 0u;
-                for (uint32_t st = 0; st < steps; ++st) {
-                    if (yt++ > y_per) yt = 0u;
-                    if (xt++ > x_per) xt = 0u;
-                }
+                uint32_t xt = mkw_kcl_wrap_after(x_per, g->settings[3], steps);
+                uint32_t yt = mkw_kcl_wrap_after(y_per, 0u, steps);
                 float xd = mkw_cosf((2.0f * KCL_F_PI / (float)x_per) * (float)xt) * (float)g->settings[2];
                 float yd = mkw_cosf((2.0f * KCL_F_PI / (float)y_per) * (float)yt) * (float)g->settings[5];
                 MkwVec3 disp = mkw_q_rotate(g->obj_q, (MkwVec3){xd, yd, 0.0f});

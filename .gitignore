@@ -4,6 +4,8 @@ cuda/build/
 verify
 cuda/mkw_bench
 cuda/mkw_search
+cuda/race12_gpu
+test_race12
 
 # local data (never commit game files or traces derived from them)
 oracle/

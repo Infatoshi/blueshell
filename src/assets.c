@@ -212,10 +212,20 @@ static int parse_kmp(MkwCourse *c, const uint8_t *buf, uint32_t sz) {
             memset(c->obake_grid, -1, sizeof(c->obake_grid));
             c->num_obake_blocks = 0;
             c->num_gobjs = 0;
+            c->num_item_boxes = 0;
             for (uint32_t i = 0; i < cnt; i++) {
                 const uint8_t *e = sec + 8 + i * 60u;
                 uint16_t oid = be16(e + 0x00);
                 uint16_t pres = be16(e + 0x3A);
+                /* Item boxes: itembox (0x065) and the moving item-box variants. Recorded
+                 * here, before the collidable-GOBJ filter, so race12 sees every box. */
+                if (MKW_IS_ITEMBOX_ID(oid) && (pres & 1u) != 0 &&
+                    c->num_item_boxes < MKW_MAX_ITEM_BOXES) {
+                    MkwItemBox *ib = &c->item_boxes[c->num_item_boxes++];
+                    ib->pos = bev3(e + 0x04);
+                    ib->gobj_id = oid;
+                    ib->pad = 0;
+                }
                 if ((oid == 0x13cu || oid == 0x16fu || oid == 0x170u) && (pres & 1u) != 0) {
                     if (c->num_obake_blocks < 656u) {
                         MkwVec3 bpos = bev3(e + 0x04);

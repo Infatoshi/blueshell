@@ -1,5 +1,15 @@
-"""Live 12-racer 150cc Grand Prix in Dolphin, player 0 driven closed-loop by a
-(blind, solo-trained) MkwPolicy; reports live placement and official times.
+"""Live 12-racer 150cc Grand Prix in Dolphin, player 0 driven closed-loop by an
+MkwPolicy; reports live placement, item pickups/uses, official times and cup
+points (15-12-10-8-7-6-5-4-3-2-1-0).
+
+The policy's input width and button count are read from the .bin size: a
+248-dim solo policy (1,719,808 floats at h=512) uses libmkw_live_obs_ego.so; a
+290-dim 12-player GP policy (1,741,312 floats, 5 buttons; 1,741,824 floats,
+6 buttons with 5 = A+R+L 0x0160) uses libmkw_live_obs_gp12.so
+(MKW_OBS_LIB_GP12, else MKW_POLICY_ROOT/build/mkw/), fed every frame with the
+11 opponents' position / velocity / race completion / placement from
+MemoryWatcher. Item trailing is inferred from player 0's own pad (L bit), so
+A+L and A+R+L both hold a trailed item.
 
   python dolphin_gp_150cc.py --cup mushroom --combo funky_flame_runner \
       --weights best.bin --obs-lib libmkw_live_obs_ego.so --races 4 --out-full gp_mushroom.mp4
@@ -46,7 +56,8 @@ def main():
     d = ap.add_mutually_exclusive_group()
     d.add_argument("--weights", help="MkwPolicy .bin (closed loop)")
     d.add_argument("--tape", help="raw pad tape for race 1 only (open loop)")
-    ap.add_argument("--obs-lib", default=None, help="default: libmkw_live_obs_ego.so (mkwlo ABI)")
+    ap.add_argument("--obs-lib", default=None,
+                    help="default by policy width: libmkw_live_obs_ego.so (248) / libmkw_live_obs_gp12.so (290)")
     ap.add_argument("--hidden", type=int, default=None, help="override inferred hidden size")
     ap.add_argument("--layers", type=int, default=None, help="override inferred MinGRU layers")
     ap.add_argument("--det", action="store_true")
@@ -100,12 +111,18 @@ def main():
     first_szs = M.COURSE_BY_ID[rc["course"]]
     driver = pads = None
     if args.weights:
-        driver = M.PolicyDriver(args.weights, args.obs_lib or M.default_obs_lib(), first_szs, det=args.det,
+        driver = M.PolicyDriver(args.weights, args.obs_lib, first_szs, det=args.det,
                                 seed=args.seed, hidden=args.hidden, layers=args.layers)
         print(f"[policy] {driver.describe()}", flush=True)
-        bad = driver.bridge.check_action_pad()
+        bad = driver.bridge.check_action_pad(driver.n_buttons)
+        n_act = 15 * 15 * driver.n_buttons * 3
         if bad:
-            raise SystemExit(f"[policy] FAIL: action_pad disagrees with mkw_pad.h on {bad} actions")
+            raise SystemExit(f"[policy] FAIL: action_pad disagrees with mkw_pad.h on {bad}/{n_act} actions "
+                             f"({driver.n_buttons} buttons; rebuild the obs lib for A+R+L)")
+        if bad is not None:
+            print(f"[policy] action_pad == mkw_pad.h on all {n_act} actions ({driver.n_buttons} buttons"
+                  f"{', 5 = A+R+L 0x%04x' % M.action_pad(7, 7, 5, 0)[0] if driver.n_buttons == 6 else ''})",
+                  flush=True)
     else:
         _, pads = M.read_tape(args.tape)
     run_root = f"{M.CACHE}/mkw_demo_{name}"
@@ -117,6 +134,10 @@ def main():
     race_start = finish_field = None
     between = False          # after a finish: tapping A through results
     results = []
+    cup_pts = 0
+    item = (M.ITEM_NONE, 0)      # player 0 item slot last frame
+    items = {"pickups": 0, "uses": 0}
+    last_place = None
     mw_checked = False
     menu_limit = sched[-1][0] + 2400
     t0 = time.time()
@@ -138,13 +159,16 @@ def main():
                       f"mode={M.GAME_MODE.get(vals[M.F['rc_mode']])} engine={M.ENGINE.get(vals[M.F['rc_engine']])} "
                       f"racers={n_players} types={types.count('local')} local + {types.count('cpu')} cpu "
                       f"pngs_deleted={pruned} ({time.time() - t0:.1f}s)", flush=True)
+                item, items, last_place = (M.ITEM_NONE, 0), {"pickups": 0, "uses": 0}, None
                 if driver:
                     driver.bridge.switch(szs)
                     driver.reset()
                     hs = float(sum(x.abs().sum() for x in driver.h))
+                    gp = (f" gp12 draft={driver.bridge.draft} item_boxes={driver.bridge.n_boxes}"
+                          if driver.gp12 else "")
                     print(f"[policy] reset for race {race_no}: obs course={driver.bridge.szs} "
                           f"(mkwlo id {driver.bridge.course_id}) MinGRU |h|={hs:.1f} has_prev={driver.has_prev} "
-                          f"prev={driver.prev_act.tolist()}", flush=True)
+                          f"prev={driver.prev_act.tolist()}{gp}", flush=True)
             if race_start is None:
                 if dump and f % 300 == 0:
                     dol.prune_pngs()  # menus / results screens: keep disk use flat
@@ -171,6 +195,37 @@ def main():
                           f"pos=({px:.1f},{M.u2f(vals[M.F['pos_y']]):.1f},{M.u2f(vals[M.F['pos_z']]):.1f}) "
                           f"speed={sp:.2f} position={vals[M.F['position_word']] >> 24} "
                           f"lap={vals[M.F['lap_word']] >> 16} -> {'VALID' if good else 'SUSPECT'}", flush=True)
+                    opp = M.gp_opponents(vals)
+                    n_live = sum(1 for r in opp if any(r))
+                    print(f"[mw] opponents live: {n_live}/11 rows non-zero", flush=True)
+                    for p, r in zip(M.GP_OPPONENTS, opp):
+                        print(f"[mw]   p{p:<2d} pos=({r[0]:.1f},{r[1]:.1f},{r[2]:.1f}) vel=({r[3]:.2f},{r[4]:.2f}) "
+                              f"comp={r[5]:.3f} place={int(r[6])}", flush=True)
+                    if driver and driver.gp12:
+                        o = driver.bridge.out
+                        print(f"[mw] gp12 obs extras[248:290] nonzero={int((o[248:] != 0).sum())}/42 "
+                              f"draft={driver.bridge.draft} trailing={driver.trailing}", flush=True)
+                if finish_field is None and 1 <= stage <= 3:
+                    cur_item = M.item_slot(vals)
+                    if cur_item != item:
+                        (pid, pn), (cid, cn) = item, cur_item
+                        if pid == M.ITEM_NONE and cid != M.ITEM_NONE:
+                            items["pickups"] += 1
+                            what = "pickup"
+                        elif cid == pid and cn < pn or (cid == M.ITEM_NONE and pid != M.ITEM_NONE):
+                            items["uses"] += 1
+                            what = "use"
+                        else:
+                            what = "change"
+                        print(f"[item] race {race_no} T={T} {what}: {M.ITEM_NAMES.get(pid)}x{pn} -> "
+                              f"{M.ITEM_NAMES.get(cid)}x{cn} place={place(vals[M.F['position_word']] >> 24)}",
+                              flush=True)
+                        item = cur_item
+                    pl = vals[M.F["position_word"]] >> 24
+                    if stage == 2 and pl != last_place and 1 <= pl <= 12:
+                        if last_place is not None:
+                            print(f"[place] race {race_no} T={T} {place(last_place)} -> {place(pl)}", flush=True)
+                        last_place = pl
                 # player 0 finished: RaceManagerPlayer flag 2 (the global stage only
                 # reaches 4 once the race itself ends, which in a GP can lag the player)
                 if finish_field is None and (stage == 4 or vals[M.F["rmp_flags"]] & 2):
@@ -178,7 +233,8 @@ def main():
                     t = M.times(vals)
                     pos = vals[M.F["position_word"]] >> 24
                     results.append([race_no, M.COURSE_BY_ID.get(vals[M.F["rc_course"]], "?"), pos, t["official"]])
-                    print(f"[race {race_no}] FINISHED {place(pos)} of 12  official={t['official']} "
+                    print(f"[race {race_no}] FINISHED {place(pos)} of 12 (+{M.GP_POINTS[pos - 1] if 1 <= pos <= 12 else 0} pts) "
+                          f"items: {items['pickups']} pickups {items['uses']} uses  official={t['official']} "
                           f"(L1={t['L1']} L2={t['L2']} L3={t['L3']}) stage={stage} rmp_flags={vals[M.F['rmp_flags']]} "
                           f"T={T} decisions={driver.decisions if driver else 0} ({time.time() - t0:.1f}s)", flush=True)
                 if finish_field is not None:
@@ -222,8 +278,14 @@ def main():
         if driver:
             driver.close()
     print(f"[dolphin] {dol.frame} fields in {time.time() - t0:.1f}s", flush=True)
+    if driver:
+        print(f"[policy] usage: {driver.usage()}", flush=True)
     for r, szs, pos, tm in results:
-        print(f"[result] race {r} {szs}: {place(pos)} of 12, {tm}", flush=True)
+        pts = M.GP_POINTS[pos - 1] if tm != "DNF" and 1 <= pos <= 12 else 0
+        cup_pts += pts
+        print(f"[result] race {r} {szs}: {place(pos)} of 12, {tm}, +{pts} pts (cup total {cup_pts})", flush=True)
+    if results:
+        print(f"[cup] {args.cup} {args.engine}: {cup_pts} points after {len(results)} race(s)", flush=True)
     shutil.rmtree(run_root, ignore_errors=True)
 
 

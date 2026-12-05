@@ -15,14 +15,24 @@ CDIV := sed -E -e '/^[[:space:]]*\#/!s@/([[:space:]]*)([0-9]+\.[0-9]*f)@/\1MKW_C
 
 .PHONY: all clean ptx_audit cpu_objs
 
-all: mkw_bench mkw_search
+all: mkw_bench mkw_search race12_gpu
 
 build:
 	@mkdir -p build
 
 # The CPU objects come from the top-level Makefile.
 cpu_objs:
-	$(MAKE) -C .. verify
+	$(MAKE) -C .. verify build/race12.o
+
+# race12 (12-player GP layer) under nvcc: unity build + GPU vs CPU state parity.
+build/race12_cuda.c: ../src/race12.c Makefile | build
+	sed 's/^static const int8_t R12_GRID_/static __device__ const int8_t R12_GRID_/' $< | $(CDIV) > $@
+
+build/race12_cuda.o: race12_cuda.cu mkw_ftz.cuh $(CUDA_GEN_SRCS) build/race12_cuda.c ../include/mkw_types.h ../include/mkw_sim.h ../include/mkw_race12.h | build
+	$(NVCC) $(NVCC_FLAGS) -c $< -o $@
+
+race12_gpu: build/race12_cuda.o cpu_objs
+	$(NVCC) $(NVCC_FLAGS) build/race12_cuda.o $(CPU_OBJS) ../build/race12.o -o $@ -lm
 
 CUDA_GEN_SRCS := build/math_cuda.c build/kcl_cuda.c build/dynamics_cuda.c build/susp_cuda.c build/collide_cuda.c build/move_cuda.c build/race_cuda.c
 
@@ -86,4 +96,4 @@ ptx_audit: $(CUDA_GEN_SRCS) mkw_ftz.cuh | build
 	else echo "PTX_AUDIT PASS: no literal-divisor reciprocal folds ($$(wc -l < build/audit_ftz.consts) mul-by-literal constants, all present in IEEE build)"; fi
 
 clean:
-	rm -rf build mkw_bench mkw_search
+	rm -rf build mkw_bench mkw_search race12_gpu

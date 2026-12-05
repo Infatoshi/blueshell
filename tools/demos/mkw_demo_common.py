@@ -15,7 +15,8 @@ in MKW_VULKAN_DENY (e.g. "0,3") are refused.
 Paths come from environment variables (see README.md, Live Dolphin demos):
 MKW_DOLPHIN_BIN, MKW_WBFS, MKW_DISC_DIR, MKW_TEMPLATE_DIR, MKW_SAVE_UNLOCK,
 MKW_RECOMP_DIR / MKW_DEMO_BOOT, and for policy demos MKW_POLICY_ROOT and
-MKW_OBS_LIB. A missing one is reported when it is first needed.
+MKW_OBS_LIB (248-dim solo policies) / MKW_OBS_LIB_GP12 (290-dim 12-player
+Grand Prix policies). A missing one is reported when it is first needed.
 """
 import os
 import re
@@ -46,6 +47,7 @@ _ENV_HELP = {
     "MKW_SAVE_UNLOCK": "save data directory holding an unlocked rksys.dat (title/00010004/524d4345/data/)",
     "MKW_POLICY_ROOT": "PufferLib tree that provides ocean.mkw.diagnose_policy (policy demos only)",
     "MKW_OBS_LIB": "libmkw_live_obs_ego.so built from the PufferLib mkw ocean env (policy demos only)",
+    "MKW_OBS_LIB_GP12": "libmkw_live_obs_gp12.so built from the PufferLib mkw ocean env (290-dim GP policies)",
     "MKW_SAMPLES_DIR": ".rkg/.krkg ghost sample directory",
     "MKW_RECOMP_DIR": "static recompile tree used for menu-route checks (contains out/disc)",
     "MKW_DEMO_BOOT": "static recompile binary used for menu-route checks",
@@ -79,6 +81,7 @@ KINOKO_SAMPLES = _env("MKW_SAMPLES_DIR", str(REPO_ROOT / "samples"))
 # libmkw_live_obs_ego.so (ego_obs=1, mkwlo_* ABI)
 POLICY_ROOT = _env("MKW_POLICY_ROOT")
 OBS_LIB = _env("MKW_OBS_LIB")
+OBS_LIB_GP12 = _env("MKW_OBS_LIB_GP12")
 RKSYS = "title/00010004/524d4345/data/rksys.dat"
 CACHE = _env("MKW_CACHE_DIR", os.path.join(os.path.expanduser("~"), ".cache"))
 # Vulkan adapters the demos must never use, e.g. MKW_VULKAN_DENY=0,3 on a host
@@ -197,9 +200,44 @@ EXTRA = [
     ("p1_fin_w1", "809B8F70 C 4 40 4"), ("p1_fin_w2", "809B8F70 C 4 40 8"),
     ("p1_pos_x", "809BD110 20 4 0 8 90 4 68"), ("p1_pos_z", "809BD110 20 4 0 8 90 4 70"),
 ]
+
+# 12-player Grand Prix opponents p = 1..11: RaceManagerPlayer[p] race completion
+# (+0xC f32) and position word (+0x20, byte 0 = placement), kart p position and
+# horizontal velocity. These feed the 290-dim gp12 observation (opponent rows
+# {pos_x, pos_y, pos_z, vel_x, vel_z, completion, rank}). A chain that is already
+# listed above (p1_completion, p1_pos_x, p1_pos_z) is not watched twice; its
+# opp name is an alias of the existing field index.
+GP_OPP_CHAINS = {
+    "comp": "809B8F70 C {o} C", "pos_word": "809B8F70 C {o} 20",
+    "pos_x": "809BD110 20 {o} 0 8 90 4 68", "pos_y": "809BD110 20 {o} 0 8 90 4 6C",
+    "pos_z": "809BD110 20 {o} 0 8 90 4 70",
+    "vel_x": "809BD110 20 {o} 0 8 90 4 D4", "vel_z": "809BD110 20 {o} 0 8 90 4 DC",
+}
+GP_OPPONENTS = range(1, 12)
+
+
+def _norm_chain(c):
+    return " ".join(t.upper() for t in c.split())
+
+
+_have = {_norm_chain(c) for c in FIELD_CHAINS} | {_norm_chain(c) for _, c in EXTRA}
+_gp_alias = []
+for _p in GP_OPPONENTS:
+    for _k, _fmt in GP_OPP_CHAINS.items():
+        _c = _fmt.format(o=f"{4 * _p:X}")
+        _gp_alias.append((f"opp{_p}_{_k}", _c))
+        if _norm_chain(_c) not in _have:
+            _have.add(_norm_chain(_c))
+            EXTRA.append((f"opp{_p}_{_k}", _c))
 NAMES = FIELD_NAMES + [n for n, _ in EXTRA]
 CHAINS = FIELD_CHAINS + [c for _, c in EXTRA]
 F = {n: i for i, n in enumerate(NAMES)}
+_chain_idx = {}
+for _i, _c in enumerate(CHAINS):
+    _chain_idx.setdefault(_norm_chain(_c), _i)
+for _n, _c in _gp_alias:
+    F.setdefault(_n, _chain_idx[_norm_chain(_c)])
+del _have, _gp_alias, _chain_idx
 
 PLAYER_TYPE = {0: "local", 1: "cpu", 2: "unknown", 3: "ghost", 4: "remote", 5: "none"}
 GAME_MODE = {0: "grand_prix", 1: "vs", 2: "time_trial", 3: "battle"}
@@ -907,18 +945,60 @@ def encode_mp4(png_dir, pngs, out, fps=60, scale="912:684"):
 # --------------------------------------------------------------------------
 # Closed-loop policy (PufferLib MkwPolicy + live obs shared library)
 # --------------------------------------------------------------------------
-_BTN5 = [0, A, R, A | R, A | L]
+_BTN5 = [0, A, R, A | R, A | L]                # 5-button policies (every pre-num_buttons checkpoint)
+_BTN6 = [0, A, R, A | R, A | L, A | R | L]     # num_buttons=6: 5 = A+R+L (drift/hop while trailing)
 _TRK3 = [0, UP, DOWN]
 
 
 def action_pad(x, yi, bi, ti):
-    """factored action (x 0..14, y 0..14, buttons 0..4, trick 0..2) -> GC pad (hvec.action_pad)"""
+    """factored action (x 0..14, y 0..14, buttons 0..5, trick 0..2) -> GC pad (mkw_pad.h).
+    Buttons 0..4 are the 5-button table; 5 = A+R+L (0x0160); out of range clamps like mkw_pad.h."""
     sx, sy = level_s8(int(x), int(yi))
-    return _BTN5[int(bi)] | _TRK3[int(ti)], int(sx), int(sy)
+    bi = min(max(int(bi), 0), len(_BTN6) - 1)
+    return _BTN6[bi] | _TRK3[int(ti)], int(sx), int(sy)
 
 
 EGO_OBS_DIM = 248   # obs66 + kcl144 + prev_act38 (mkw_ego_obs.h)
+GP12_OBS_DIM = 290  # ego 248 + 42 gp12 extras (mkw_gp12_obs.h)
 ACT_SIZES = [15, 15, 5, 3]
+ACT_SIZES_BTN6 = [15, 15, 6, 3]
+# MKWii item slot ids (809BEE20 14 8C); 20 = empty slot
+ITEM_NAMES = {0: "green_shell", 1: "red_shell", 2: "banana", 3: "fake_item_box", 4: "mushroom",
+              5: "triple_mushroom", 6: "bob-omb", 7: "blue_shell", 8: "lightning", 9: "star",
+              10: "golden_mushroom", 11: "mega_mushroom", 12: "blooper", 13: "pow", 14: "thundercloud",
+              15: "bullet_bill", 16: "triple_green", 17: "triple_red", 18: "triple_banana", 20: "none"}
+ITEM_NONE = 20
+GP_POINTS = [15, 12, 10, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+_TRAILABLE = {0, 1, 2, 3, 6}   # held behind while L is down (race12 r12_item_trailable)
+_TRIPLE = {16, 17, 18}         # trail after the first L press (race12 r12_item_triple)
+
+
+def s32(u):
+    u &= 0xFFFFFFFF
+    return u - (1 << 32) if u & 0x80000000 else u
+
+
+def item_slot(vals):
+    """(item id, count) for player 0; id 20 (none) for an empty or unreadable slot."""
+    it, n = s32(vals[F["item_id"]]), s32(vals[F["item_count"]])
+    if it not in ITEM_NAMES or n <= 0:
+        return ITEM_NONE, 0
+    return it, n
+
+
+def gp_opponents(vals):
+    """11 x 7 opponent rows {pos_x, pos_y, pos_z, vel_x, vel_z, race_completion,
+    rank} for players 1..11. Slots whose RaceConfig type is 5 (none) stay all
+    zero, which libmkw_live_obs_gp12 treats as absent."""
+    rows = []
+    for p in GP_OPPONENTS:
+        if vals[F[f"rc_type{p}"]] == 5:
+            rows.append([0.0] * 7)
+            continue
+        g = lambda k: vals[F[f"opp{p}_{k}"]]  # noqa: E731
+        rows.append([u2f(g("pos_x")), u2f(g("pos_y")), u2f(g("pos_z")), u2f(g("vel_x")), u2f(g("vel_z")),
+                     u2f(g("comp")), float((g("pos_word") >> 24) & 0xFF)])
+    return rows
 
 
 def szs_name(course):
@@ -1024,9 +1104,9 @@ class LiveObsBridge:
         self.lib.live_obs_compute(self.ctx, self.C.byref(self.raw), self.out.ctypes.data_as(self.C.c_void_p))
         return self.out
 
-    def check_action_pad(self):
+    def check_action_pad(self, n_buttons=5):
         """action_pad() vs the lib's mkw_factored_pad (MKW_STICK_S8 + BTN + TRK)
-        for all 15*15*5*3 actions; returns the mismatch count (ego ABI only)."""
+        for all 15*15*n_buttons*3 actions; returns the mismatch count (ego ABI only)."""
         if not self.ego:
             return None
         C = self.C
@@ -1034,7 +1114,7 @@ class LiveObsBridge:
         bad = 0
         for ax in range(15):
             for ay in range(15):
-                for ab in range(5):
+                for ab in range(n_buttons):
                     for at in range(3):
                         self.lib.mkwlo_factored_pad(ax, ay, ab, at, C.byref(b), C.byref(x), C.byref(y))
                         bad += action_pad(ax, ay, ab, at) != (b.value, x.value, y.value)
@@ -1048,11 +1128,133 @@ class LiveObsBridge:
             self.course_id = None
 
 
-def infer_policy_shape(n_floats, obs_dim=EGO_OBS_DIM, hidden=None, layers=None):
-    """MkwPolicy .bin float count = obs*h + h*(sum(ACT_SIZES)+1) + layers*3*h^2
+class Gp12LiveBridge:
+    """raw MemoryWatcher words + 11 opponent rows -> 290-float gp12 observation
+    through libmkw_live_obs_gp12.so (mkwlo_gp12_* ABI), the same
+    mkw_gp12_fill_extra42() the PufferLib gp12_mode=1 env calls. The draft
+    counter lives in the lib (reset() at every countdown, one live_step per
+    race frame). Not readable live (no RAM chain yet) and fed as 0:
+    invincibility, stun and incoming-threat; trailing is derived from the
+    pad (see PolicyDriver)."""
+
+    ego = True
+
+    def __init__(self, lib_path, course_szs):
+        import ctypes as C
+        import numpy as np
+        self.C, self.np = C, np
+        self.path = lib_path
+        self.lib = L = C.CDLL(lib_path)
+        _p, _i = C.c_void_p, C.c_int
+        for name, res, argt in [
+            ("mkwlo_gp12_open", _p, [C.c_char_p, _i, _i]), ("mkwlo_gp12_close", None, [_p]),
+            ("mkwlo_gp12_reset", None, [_p]), ("mkwlo_gp12_course_name", C.c_char_p, [_i]),
+            ("mkwlo_gp12_num_item_boxes", _i, [_p]),
+            ("mkwlo_gp12_live_step", _i, [_p, _p, _i, _i, _i, _i, C.c_float, _p, _i, _i, _i, _p, _p]),
+            ("mkwlo_gp12_factored_pad", None, [_i] * 4 + [_p] * 3),
+        ]:
+            fn = getattr(L, name)
+            fn.restype, fn.argtypes = res, argt
+        nf, od = L.mkwlo_gp12_n_fields(), L.mkwlo_gp12_obs_dim()
+        if nf != N_RAW or od != GP12_OBS_DIM:
+            raise RuntimeError(f"{lib_path}: mkwlo_gp12_n_fields={nf} obs_dim={od}, expected {N_RAW}/{GP12_OBS_DIM}")
+        self.course_ids = {}
+        for i in range(42):
+            nm = L.mkwlo_gp12_course_name(i)
+            if nm:
+                self.course_ids[nm.decode()] = i
+        self.dim = GP12_OBS_DIM
+        self.raw = np.zeros(N_RAW, np.uint32)
+        self.opp = np.zeros((len(GP_OPPONENTS), 7), np.float32)
+        self.prev = np.zeros(4, np.int32)
+        self.out = np.zeros(GP12_OBS_DIM, np.float32)
+        self.draft = 0
+        self.n_boxes = 0
+        self.ctx = None
+        self.szs = None
+        self.course_id = None
+        self.switch(course_szs)
+
+    def switch(self, course_szs):
+        szs = szs_name(course_szs)
+        if szs == self.szs:
+            return
+        self.close()
+        if szs not in self.course_ids:
+            raise RuntimeError(f"{self.path}: no mkwlo_gp12 course named {szs!r}")
+        cid = self.course_ids[szs]
+        self.ctx = self.lib.mkwlo_gp12_open(DISC_ROOT.encode(), cid, 1)
+        if not self.ctx:
+            raise RuntimeError(f"gp12 live obs open failed for {szs} ({self.path})")
+        self.szs, self.course_id = szs, cid
+        self.n_boxes = self.lib.mkwlo_gp12_num_item_boxes(self.ctx)
+
+    def reset(self):
+        if self.ctx:
+            self.lib.mkwlo_gp12_reset(self.ctx)
+        self.draft = 0
+
+    def obs(self, vals, has_prev=0, prev_act=None, trailing=0):
+        for i in range(N_RAW):
+            self.raw[i] = vals[i] & 0xFFFFFFFF
+        self.opp[:] = gp_opponents(vals)
+        self.prev[:] = prev_act if prev_act is not None else 0
+        rank = (vals[F["position_word"]] >> 24) & 0xFF
+        self.draft = self.lib.mkwlo_gp12_live_step(
+            self.ctx, self.raw.ctypes.data, int(rank), int(trailing), 0, 0, 0.0, self.opp.ctypes.data,
+            len(self.opp), 0, 1 if has_prev else 0, self.prev.ctypes.data, self.out.ctypes.data)
+        return self.out
+
+    def check_action_pad(self, n_buttons=5):
+        """action_pad() vs mkwlo_gp12_factored_pad over 15*15*n_buttons*3 actions
+        (n_buttons=6 needs a lib built with A+R+L, else button 5 mismatches)."""
+        C = self.C
+        b, x, y = C.c_uint16(), C.c_int8(), C.c_int8()
+        bad = 0
+        for ax in range(15):
+            for ay in range(15):
+                for ab in range(n_buttons):
+                    for at in range(3):
+                        self.lib.mkwlo_gp12_factored_pad(ax, ay, ab, at, C.byref(b), C.byref(x), C.byref(y))
+                        bad += action_pad(ax, ay, ab, at) != (b.value, x.value, y.value)
+        return bad
+
+    def close(self):
+        if self.ctx:
+            self.lib.mkwlo_gp12_close(self.ctx)
+            self.ctx = None
+            self.szs = None
+            self.course_id = None
+
+
+def infer_policy_spec(n_floats, hidden=None, layers=None):
+    """(obs_dim, hidden, layers, act_sizes) of an MkwPolicy .bin from its float count:
+    1719808 -> (248, 512, 2, [15,15,5,3]) solo ego policy, 1741312 -> (290, 512, 2, [15,15,5,3])
+    gp12, 1741824 -> (290, 512, 2, [15,15,6,3]) gp12 with A+R+L. General h / layers are
+    solved from the same formula."""
+    fits = []
+    for acts in (ACT_SIZES, ACT_SIZES_BTN6):
+        for od in (EGO_OBS_DIM, GP12_OBS_DIM):
+            try:
+                fits.append((od,) + infer_policy_shape(n_floats, od, hidden, layers, acts) + (list(acts),))
+            except ValueError:
+                pass
+    if len(fits) != 1:
+        raise ValueError(f"{n_floats} floats: {'no' if not fits else 'ambiguous'} MkwPolicy shape "
+                         f"for obs_dim 248/290 x 5/6 buttons {fits}")
+    return fits[0]
+
+
+def infer_obs_dim(n_floats, hidden=None, layers=None):
+    """(obs_dim, hidden, layers) of an MkwPolicy .bin (see infer_policy_spec)."""
+    return infer_policy_spec(n_floats, hidden, layers)[:3]
+
+
+def infer_policy_shape(n_floats, obs_dim=EGO_OBS_DIM, hidden=None, layers=None, act_sizes=ACT_SIZES):
+    """MkwPolicy .bin float count = obs*h + h*(sum(act_sizes)+1) + layers*3*h^2
     (bias-free encoder, decoder, MinGRU layers). Solves for hidden given the
     layer count (default 2): 466688 -> (256, 2), 1719808 -> (512, 2)."""
-    lin = obs_dim + sum(ACT_SIZES) + 1
+    lin = obs_dim + sum(act_sizes) + 1
     if hidden:
         for L in ([layers] if layers else range(1, 9)):
             if lin * hidden + 3 * L * hidden * hidden == n_floats:
@@ -1097,9 +1299,14 @@ class PolicyDriver:
         # snapshot the bytes once: a training run may rewrite latest.bin mid-load
         blob = open(weights, "rb").read()
         self.sha256 = hashlib.sha256(blob).hexdigest()
-        self.hidden, self.layers = infer_policy_shape(len(blob) // 4, EGO_OBS_DIM, hidden, layers)
-        self.pol = MkwPolicy(obs_dim=EGO_OBS_DIM, hidden_size=self.hidden, num_layers=self.layers,
-                             act_sizes=ACT_SIZES)
+        # 248-dim solo (ego_obs=1) or 290-dim 12-player GP (gp12_mode=1), 5 or 6 buttons, from the size
+        self.obs_dim, self.hidden, self.layers, self.act_sizes = infer_policy_spec(len(blob) // 4, hidden, layers)
+        self.n_buttons = self.act_sizes[2]
+        self.gp12 = self.obs_dim == GP12_OBS_DIM
+        if obs_lib is None:
+            obs_lib = default_obs_lib(self.obs_dim)
+        self.pol = MkwPolicy(obs_dim=self.obs_dim, hidden_size=self.hidden, num_layers=self.layers,
+                             act_sizes=self.act_sizes)
         with tempfile.NamedTemporaryFile(dir=CACHE, suffix=".bin") as tf:
             tf.write(blob)
             tf.flush()
@@ -1109,16 +1316,24 @@ class PolicyDriver:
         self.det = det
         self.seed = seed
         self.gen = torch.Generator(device="cpu")
-        self.bridge = LiveObsBridge(obs_lib, course_szs)
+        self.bridge = Gp12LiveBridge(obs_lib, course_szs) if self.gp12 else LiveObsBridge(obs_lib, course_szs)
+        if self.bridge.dim + (0 if self.bridge.ego else 38) != self.obs_dim:
+            raise SystemExit(f"[policy] {weights} is a {self.obs_dim}-dim policy but {obs_lib} "
+                             f"produces {self.bridge.dim} floats (set MKW_OBS_LIB_GP12 / --obs-lib)")
         self.trace_on = trace
         self.trace = []
         self.decisions = 0
+        self.btn_counts = [0] * self.n_buttons   # decisions per button index (whole run)
+        self.pad_btn_counts = {}                 # sent pad button word -> decisions
+        self.trail_decisions = 0                 # decisions with trailing == 1 (gp12)
         self.reset()
 
     def describe(self):
-        return (f"MkwPolicy hidden={self.hidden} layers={self.layers} weights={self.weights} "
-                f"sha256={self.sha256[:16]} "
-                f"obs_lib={self.bridge.path} abi={'mkwlo (ego_obs=1, 248 incl prev)' if self.bridge.ego else 'live_obs (210+38)'} "
+        abi = ("mkwlo_gp12 (gp12_mode=1, 290 = ego 248 + 42 GP)" if self.gp12 else
+               "mkwlo (ego_obs=1, 248 incl prev)" if self.bridge.ego else "live_obs (210+38)")
+        return (f"MkwPolicy obs_dim={self.obs_dim} hidden={self.hidden} layers={self.layers} "
+                f"act_sizes={self.act_sizes} weights={self.weights} sha256={self.sha256[:16]} "
+                f"obs_lib={self.bridge.path} abi={abi} "
                 f"course={self.bridge.szs}"
                 f"{'' if self.bridge.course_id is None else f' (mkwlo id {self.bridge.course_id})'} "
                 f"{'det' if self.det else f'stochastic seed={self.seed}'}")
@@ -1133,13 +1348,32 @@ class PolicyDriver:
         self.last_T = None
         self.pad = (0, 0, 0)
         self.act = None
+        self.triple_out = False
+        self.trailing = 0
+        if self.gp12:
+            self.bridge.reset()
+
+    def _trailing(self, vals):
+        """Held-item trailing, derived from player 0's own pad (no RAM chain):
+        a trailable item (shell, banana, fake box, bob-omb) trails while L is
+        down; a triple trails after its first L press, like race12."""
+        it, _ = item_slot(vals)
+        held_l = bool(self.pad[0] & L)
+        if it in _TRIPLE:
+            self.triple_out = self.triple_out or held_l
+            return int(self.triple_out)
+        self.triple_out = False
+        return int(it in _TRAILABLE and held_l)
 
     def step(self, vals):
         np, torch = self.np, self.torch
         T = vals[F["race_timer"]]
         if T == self.last_T:
             return self.pad
-        if self.bridge.ego:
+        if self.gp12:
+            self.trailing = self._trailing(vals)
+            o = self.bridge.obs(vals, self.has_prev, self.prev_act, self.trailing)
+        elif self.bridge.ego:
             o = self.bridge.obs(vals, self.has_prev, self.prev_act)
         else:
             o = np.concatenate([self.bridge.obs(vals), self.prev])
@@ -1159,13 +1393,29 @@ class PolicyDriver:
         self.prev[:] = 0
         self.prev[a[0]] = 1
         self.prev[15 + a[1]] = 1
-        self.prev[30 + a[2]] = 1
+        if a[2] >= 5:  # A+R+L sets both A+R and A+L (mkw_prev_btn_write)
+            self.prev[33] = self.prev[34] = 1
+        else:
+            self.prev[30 + a[2]] = 1
         self.prev[35 + a[3]] = 1
         self.act = a
         self.pad = action_pad(*a)
         self.last_T = T
         self.decisions += 1
+        self.btn_counts[a[2]] += 1
+        bw = self.pad[0] & ~(UP | DOWN)
+        self.pad_btn_counts[bw] = self.pad_btn_counts.get(bw, 0) + 1
+        self.trail_decisions += int(self.trailing)
         return self.pad
+
+    def usage(self):
+        """One-line button usage summary (A+R+L = button 5 on 6-button policies)."""
+        names = ["none", "A", "R", "A+R", "A+L", "A+R+L"][:self.n_buttons]
+        n = max(1, self.decisions)
+        btn = " ".join(f"{nm}={c / n:.3f}" for nm, c in zip(names, self.btn_counts))
+        pads = " ".join(f"0x{k:04x}:{v}" for k, v in sorted(self.pad_btn_counts.items()))
+        return (f"{self.decisions} decisions, buttons {btn}; pad button words {pads}; "
+                f"trailing decisions={self.trail_decisions}")
 
     def save_trace(self, path):
         np = self.np
@@ -1183,12 +1433,15 @@ class PolicyDriver:
         self.bridge.close()
 
 
-def default_obs_lib():
-    """MKW_OBS_LIB, else MKW_POLICY_ROOT/build/mkw/libmkw_live_obs_ego.so."""
-    if OBS_LIB:
-        return need("MKW_OBS_LIB")
+def default_obs_lib(obs_dim=EGO_OBS_DIM):
+    """248: MKW_OBS_LIB, else MKW_POLICY_ROOT/build/mkw/libmkw_live_obs_ego.so.
+    290: MKW_OBS_LIB_GP12, else MKW_POLICY_ROOT/build/mkw/libmkw_live_obs_gp12.so."""
+    var, so = (("MKW_OBS_LIB_GP12", "libmkw_live_obs_gp12.so") if obs_dim == GP12_OBS_DIM
+               else ("MKW_OBS_LIB", "libmkw_live_obs_ego.so"))
+    if _env(var):
+        return need(var)
     if POLICY_ROOT:
-        p = f"{POLICY_ROOT}/build/mkw/libmkw_live_obs_ego.so"
+        p = f"{POLICY_ROOT}/build/mkw/{so}"
         if os.path.exists(p):
             return p
-    return need("MKW_OBS_LIB")
+    return need(var)

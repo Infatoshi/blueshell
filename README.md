@@ -17,6 +17,12 @@ collision, KMP checkpoints and the course objects that touch the kart all run in
   reciprocal.
 - **Fast.** 156.8 million kart-steps per second on one RTX PRO 6000 Blackwell (65,536 karts), and a GPU search engine
   (`cuda/mkw_search`) whose tapes replay frame-exact on the real game in Dolphin.
+- **12-player Grand Prix (`MkwRace12`).** Cleanroom-approximated 12-racer races on top of the exact per-kart engine:
+  Tier 1 adds the 12-kart grid, weight-weighted kart collisions, slipstream drafting and live 1st to 12th rankings;
+  Tier 2 adds KMP `0x065` course item boxes, runtime `ItemSlot.bin` rank tables from your disc, shells, bananas,
+  bob-ombs, Star, Mega Mushroom, Bullet Bill, Lightning shock dodges, POW and mushrooms. Runs at ~18M agent-steps/s on
+  CPU (44 threads) with a byte-identical CUDA kernel (`cuda/race12_gpu`). Only solo Time Trial is 0-ULP verified
+  against retail; GP collision, drafting and item constants are cleanroom approximations.
 
 You need your own copy of the game. No Nintendo files are in this repo: no disc images (`.wbfs`, `.iso`), no course
 archives (`.szs`), no ghosts (`.rkg`), no save data and no traces recorded from the game (`.mkbin`). Dump the files of
@@ -25,8 +31,8 @@ your own NTSC-U disc (`RMCE01`) and point `MKW_DISC_DIR` at its `DATA/files` dir
 ## Quickstart
 
 ```bash
-make                                  # CPU engine + ./verify (C11, 0 warnings)
-make cuda                             # cuda/mkw_bench, cuda/mkw_search, and the PTX audit (needs nvcc, sm_120 default)
+make                                  # CPU engine, ./verify, and ./test_race12 (C11, 0 warnings)
+make cuda                             # cuda/mkw_bench, cuda/mkw_search, cuda/race12_gpu, and PTX audit (sm_120 default)
 
 export MKW_DISC_DIR=/path/to/RMCE01/DATA/files
 export MKW_SAMPLES_DIR=/path/to/samples      # .rkg ghosts with matching .krkg traces (Kinoko test-case format)
@@ -42,11 +48,13 @@ export MKW_ORACLE_DIR=/path/to/oracle        # .mkbin oracle tapes, if you recor
 ./cuda/mkw_search --mode polish --warm-tape gv2.txt --out gv2_polished.txt
 ./cuda/mkw_search --mode goexplore --course truck_course
 ./cuda/mkw_search --mode verify --warm-tape gv2.txt   # CPU vs GPU replay of a tape, 0 ULP or fail
+./test_race12                         # 12-player Tier 1 + Tier 2 suite across all 32 courses
+./cuda/race12_gpu --races 32 --frames 600 --verify    # 12-player GPU vs CPU byte-exact check
 ```
 
 Every data path is an environment variable or a flag (`--disc`, `--oracle`, `--samples`); the defaults are
 `./data/files`, `./oracle` and `./samples`, and a missing one is reported by name. `ARCH=sm_89 make cuda` builds for
-another GPU. Other targets: `make bench`, `make search`, `make ptx-audit`, `make test`, `make clean`.
+another GPU. Other targets: `make bench`, `make search`, `make ptx-audit`, `make test_race12`, `make test`, `make clean`.
 
 ## What is checked
 
@@ -101,6 +109,14 @@ real game in Dolphin through `tools/demos/`:
 - One 6.6 MB multi-vehicle policy finished four unseen course and vehicle pairs across all three physics classes in
   Dolphin: Daisy Circuit on the Standard Kart M (2'10"534), Koopa Cape on the Quacker (3'12"932), DS Delfino Square
   on the Wario Bike with automatic drift (3'01"336), and Ghost Valley 2 on the Mach Bike (1'43"345).
+- Training all 12 racers simultaneously in `MkwRace12` (290-float observations, 26 training courses, 6 held out,
+  warm-started from the solo generalist) lifted live 12-player 150cc retail Dolphin Grand Prix scoring across three
+  full cups (Mushroom, Star, Shell; Null backend, deterministic) from 8 points (solo Time Trial baseline) to 43 points
+  (Tier 1 contact + slipstream), 55 points (Tier 1 to clean Tier 2 curriculum, including 1st of 12 on Ghost Valley 2 in
+  1'26"545 with 5 pickups and 9 item uses), and 51 points with chaos kept on (`chaos_prob=0.10`) and a 6-button action
+  head (`A+R+L` for drift-trailing: 20 pts Mushroom, 8 pts on held-out Star Cup Daisy Circuit in 2'08"286, 23 pts Shell).
+  In a live 60 fps Vulkan 150cc Shell Cup capture, the clean Tier 2 curriculum policy won 1st of 12 on DS Yoshi Falls
+  (1'30"781) after holding Lightning for 29 seconds into Lap 3 and passing 7 karts in 12.6 seconds.
 
 ## Live Dolphin demos
 
@@ -130,19 +146,21 @@ They need things this repo cannot ship, each named by an environment variable:
 | `MKW_TEMPLATE_DIR` | a Dolphin user directory (config, NAND, a pipe-input GameCube pad) |
 | `MKW_SAVE_UNLOCK` | a save directory with an unlocked `rksys.dat` |
 | `MKW_RECOMP_DIR`, `MKW_DEMO_BOOT` | a headless build of the game used to pre-check menu routes |
-| `MKW_POLICY_ROOT`, `MKW_OBS_LIB` | the PufferLib tree and its observation library (policy demos only) |
+| `MKW_POLICY_ROOT`, `MKW_OBS_LIB`, `MKW_OBS_LIB_GP12` | the PufferLib tree and its 248-dim / 290-dim observation libraries (policy demos only; `dolphin_gp_150cc.py` auto-detects 248/5-btn, 290/5-btn, and 290/6-btn checkpoints) |
 | `MKW_VULKAN_DENY` | Vulkan adapters never to use, e.g. `0,3` (optional) |
 
 A script stops with the variable's name and this section's title when one it needs is missing.
 
 ## Layout
 
-`include/` the public API (`mkw_sim.h`), the flat state types (`mkw_types.h`), the `.szs` reader (`mkw_arc.h`) and the
-48-word field table. `src/` the engine: Broadway float math (`math.c`), KCL collision (`kcl.c`, `collide.c`), rigid
-body and suspension (`dynamics.c`, `susp.c`), kart movement, drift, boosts and tricks (`move.c`), race state,
-checkpoints, items and course objects (`race.c`), asset loading (`assets.c`, `arc.c`) and the verifier (`verify.c`).
-`cuda/` the GPU build of the same sources (`mkw_cuda.cu`), the parity and throughput bench (`mkw_bench.cu`) and the
-search engine (`mkw_search.cu`). `tools/demos/` the live Dolphin scripts.
+`include/` the public API (`mkw_sim.h`), the 12-player Grand Prix API (`mkw_race12.h`), the flat state types
+(`mkw_types.h`), the `.szs` reader (`mkw_arc.h`) and the 48-word field table. `src/` the engine: Broadway float math
+(`math.c`), KCL collision (`kcl.c`, `collide.c`), rigid body and suspension (`dynamics.c`, `susp.c`), kart movement,
+drift, boosts and tricks (`move.c`), race state, checkpoints, items and course objects (`race.c`), 12-player GP
+collisions, slipstream and items (`race12.c`, `test_race12.c`), asset loading (`assets.c`, `arc.c`) and the verifier
+(`verify.c`). `cuda/` the GPU build of the same sources (`mkw_cuda.cu`), the parity and throughput bench
+(`mkw_bench.cu`), the search engine (`mkw_search.cu`) and the 12-player GPU runner (`race12_cuda.cu`). `tools/demos/`
+the live Dolphin scripts.
 
 Every engine function is `MK_HD` (host and device), so `src/` compiles under both `gcc -O3 -ffp-contract=off` and
 `nvcc --fmad=false`. The CUDA Makefile generates device copies of `src/*.c` that differ only in `__noinline__` hints

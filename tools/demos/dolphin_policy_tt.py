@@ -69,12 +69,13 @@ def main():
           f"driver={M.CHARACTERS[ch][0]}({ch}) vehicle={M.VEHICLES[veh]}({veh}) drift={'auto' if auto else 'manual'} "
           f"backend={backend}{'' if backend == 'Null' else ' adapter=' + str(args.adapter)}", flush=True)
 
-    driver = M.PolicyDriver(args.weights, args.obs_lib or M.default_obs_lib(), co["szs"], det=args.det,
+    driver = M.PolicyDriver(args.weights, args.obs_lib, co["szs"], det=args.det,
                             seed=args.seed, hidden=args.hidden, layers=args.layers, trace=bool(args.trace))
     print(f"[policy] {driver.describe()}", flush=True)
-    bad = driver.bridge.check_action_pad()
+    bad = driver.bridge.check_action_pad(driver.n_buttons)
     if bad is not None:
-        print(f"[policy] action_pad vs mkwlo_factored_pad: {bad} mismatches over 3375 actions", flush=True)
+        print(f"[policy] action_pad vs mkwlo_factored_pad: {bad} mismatches over "
+              f"{15 * 15 * driver.n_buttons * 3} actions", flush=True)
         if bad:
             raise SystemExit("[policy] FAIL: Python action_pad disagrees with mkw_pad.h")
 

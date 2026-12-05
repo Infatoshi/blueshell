@@ -124,7 +124,7 @@ def main():
     post_finish = args.post_finish if args.post_finish is not None else (30 if args.dry_run else 180)
     driver = None
     if args.weights:
-        driver = M.PolicyDriver(args.weights, args.obs_lib or M.default_obs_lib(), co["szs"], det=args.det,
+        driver = M.PolicyDriver(args.weights, args.obs_lib, co["szs"], det=args.det,
                                 seed=args.seed)
     run_root = f"{M.CACHE}/mkw_demo_{name}"
     dol = M.DolphinRunner(run_root, rksys, backend=backend, adapter=args.adapter, dump_xfb=dump)

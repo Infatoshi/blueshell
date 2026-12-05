@@ -301,6 +301,18 @@ typedef struct {
     int32_t  fall_frame;
 } MkwObakeBlock;
 
+/* KMP GOBJ item boxes (itembox 0x0065 and moving item-box variants).
+ * Recorded before collidable-GOBJ filtering; used only by race12 GP mode. */
+#define MKW_MAX_ITEM_BOXES 64
+/* Only ObjectId 0x065 (Itembox) is an item box. 0x0CE is HeyhoShipGBA and 0x192
+ * is Choropu (moles); 0x0D5 ItemboxLine is the Toad's Factory stomper line. */
+#define MKW_IS_ITEMBOX_ID(id) ((id) == 0x0065u)
+typedef struct {
+    MkwVec3  pos;
+    uint16_t gobj_id;
+    uint16_t pad;
+} MkwItemBox;
+
 typedef struct {
     MkwKcl       kcl;
     MkwVec3      ktpt_pos;
@@ -334,6 +346,10 @@ typedef struct {
     MkwObakeBlock obake_blocks[656];
     uint32_t     num_obake_blocks;
     int16_t      obake_grid[116][122];
+    /* Appended last so every pre-existing MkwCourse field keeps its offset. */
+    MkwItemBox   item_boxes[MKW_MAX_ITEM_BOXES];
+    uint32_t     num_item_boxes;
+    uint32_t     _pad_item_boxes;
 } MkwCourse;
 
 /* ---- Vehicle + Driver Stats & BSP (parsed from Common.szs) ---- */
