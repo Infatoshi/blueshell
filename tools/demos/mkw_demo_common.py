@@ -1290,10 +1290,7 @@ class PolicyDriver:
     def __init__(self, weights, obs_lib, course_szs, det=False, seed=7, hidden=None, layers=None,
                  threads=1, trace=False):
         import numpy as np
-        import torch
-        MkwPolicy, load_bin_into_policy = import_policy_module()
-        torch.set_num_threads(threads)
-        self.np, self.torch = np, torch
+        self.np, self.torch = np, None
         import hashlib
         import tempfile
         # snapshot the bytes once: a training run may rewrite latest.bin mid-load
@@ -1305,17 +1302,25 @@ class PolicyDriver:
         self.gp12 = self.obs_dim == GP12_OBS_DIM
         if obs_lib is None:
             obs_lib = default_obs_lib(self.obs_dim)
-        self.pol = MkwPolicy(obs_dim=self.obs_dim, hidden_size=self.hidden, num_layers=self.layers,
-                             act_sizes=self.act_sizes)
-        with tempfile.NamedTemporaryFile(dir=CACHE, suffix=".bin") as tf:
-            tf.write(blob)
-            tf.flush()
-            load_bin_into_policy(self.pol, tf.name)
-        self.pol.eval()
+        if POLICY_ROOT:
+            import torch
+            MkwPolicy, load_bin_into_policy = import_policy_module()
+            torch.set_num_threads(threads)
+            self.torch = torch
+            self.pol = MkwPolicy(obs_dim=self.obs_dim, hidden_size=self.hidden, num_layers=self.layers,
+                                 act_sizes=self.act_sizes)
+            with tempfile.NamedTemporaryFile(dir=CACHE, suffix=".bin") as tf:
+                tf.write(blob)
+                tf.flush()
+                load_bin_into_policy(self.pol, tf.name)
+            self.pol.eval()
+        else:
+            from numpy_policy import Policy
+            self.pol = Policy(blob, self.obs_dim, self.hidden, self.layers, self.act_sizes)
         self.weights = weights
         self.det = det
         self.seed = seed
-        self.gen = torch.Generator(device="cpu")
+        self.gen = self.torch.Generator(device="cpu") if self.torch else None
         self.bridge = Gp12LiveBridge(obs_lib, course_szs) if self.gp12 else LiveObsBridge(obs_lib, course_szs)
         if self.bridge.dim + (0 if self.bridge.ego else 38) != self.obs_dim:
             raise SystemExit(f"[policy] {weights} is a {self.obs_dim}-dim policy but {obs_lib} "
@@ -1340,11 +1345,16 @@ class PolicyDriver:
 
     def reset(self):
         np = self.np
-        self.h = self.pol.initial_state(1, self.torch.device("cpu"))
+        if self.torch:
+            self.h = self.pol.initial_state(1, self.torch.device("cpu"))
+            self.gen.manual_seed(self.seed)
+        else:
+            self.h = self.pol.state
+            self.h.fill(0)
+            self.gen = np.random.default_rng(self.seed)
         self.has_prev = 0
         self.prev_act = np.zeros(4, np.int32)
         self.prev = np.zeros(38, dtype=np.float32)  # legacy-ABI one-hot
-        self.gen.manual_seed(self.seed)
         self.last_T = None
         self.pad = (0, 0, 0)
         self.act = None
@@ -1381,11 +1391,14 @@ class PolicyDriver:
             self.trace_course = self.bridge.szs
             self.trace.append((T,[v & 0xFFFFFFFF for v in vals[:N_RAW]], self.has_prev, self.prev_act.copy(),
                                np.array(o, np.float32)))
-        heads, _, self.h = self.pol.step(torch.from_numpy(np.array(o, np.float32)).unsqueeze(0), self.h)
-        if self.det:
-            a = [int(lg.argmax(-1)[0]) for lg in heads]
+        if torch:
+            heads, _, self.h = self.pol.step(torch.from_numpy(np.array(o, np.float32)).unsqueeze(0), self.h)
+            if self.det:
+                a = [int(lg.argmax(-1)[0]) for lg in heads]
+            else:
+                a = [int(torch.multinomial(torch.softmax(lg, -1), 1, generator=self.gen)[0, 0]) for lg in heads]
         else:
-            a = [int(torch.multinomial(torch.softmax(lg, -1), 1, generator=self.gen)[0, 0]) for lg in heads]
+            a = self.pol.actions(o, self.gen, self.det)
         if self.trace_on:
             self.trace[-1] = self.trace[-1] + (np.array(a, np.int32),)
         self.prev_act[:] = a
@@ -1444,4 +1457,5 @@ def default_obs_lib(obs_dim=EGO_OBS_DIM):
         p = f"{POLICY_ROOT}/build/mkw/{so}"
         if os.path.exists(p):
             return p
-    return need(var)
+    local = REPO_ROOT / "out/lib/libblueshell.so"
+    return str(local) if local.exists() else need(var)

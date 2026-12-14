@@ -99,9 +99,72 @@ course); the 156.8 Mfps figure is `mkw_bench`'s fixed-input batch.
 
 ## Reinforcement learning
 
-Training lives outside this repo: the simulator is wrapped as a PufferLib 6.0 ocean environment, which keeps this
-repo to the engine, its verifier and the search. Policies trained there only ever see the simulator, then drive the
-real game in Dolphin through `tools/demos/`:
+Build the standalone runner on Linux with a C++17 compiler, OpenMP, libyaml development files,
+CUDA and cuBLAS. Use `make runtime ARCH=sm_89` for a different GPU architecture. The default is
+`sm_120`. The CPU verifier still builds with plain `make`.
+
+```bash
+make -j8 runtime
+bs=out/bin/blueshell
+$bs setup --iso /path/to/RMCE01.wbfs
+$bs gate
+$bs train configs/luigi.yaml out/run /path/to/six-button.bin
+$bs score configs/luigi.yaml out/run/model.bin out/run/race.rec
+$bs replay configs/luigi.yaml out/run/race.rec
+```
+
+Setup uses Wiimms ISO Tools (`wit`) and accepts ISO or WBFS. Use `setup --files /path/to/DATA/files`
+to link an extracted directory instead. Setup keeps local assets under ignored `out/data`.
+The gate also needs the paired ghost samples and oracle recordings described above. Those are
+separate from the game disc. With only a disc, run `make test-runtime` after setup to exercise
+training, scoring, replay, episode resets and rejection of malformed inputs.
+
+Training and scoring use the C simulator, a CUDA MinGRU policy and full-batch recurrent PPO.
+The CPU builds observations, steps each race, samples actions and computes advantages.
+CUDA handles the model, backpropagation and Adam. The simulator reuses the course geometry it
+already loaded for ray casts. The training loop has no Python or PufferLib dependency.
+
+- `configs/time_trial.yaml` uses solo driving, 248 inputs and five buttons.
+- `configs/tier1.yaml` adds collisions and drafting with 12 simultaneous drivers.
+- `configs/gp12.yaml` adds items, six buttons, mirroring and random perturbations over 26 courses.
+- `configs/clean.yaml` and `configs/luigi.yaml` run a single full Luigi Circuit race with five
+  and six buttons respectively. `configs/smoke.yaml` caps evaluation at 360 frames.
+
+The examples use short training budgets to exercise the workflow. Omit the initial weights to
+start from scratch. For a warm start, supply a flat float32 checkpoint with matching input width,
+hidden size and layer count. A five-button checkpoint can initialize a six-button policy. The
+added decoder row starts at zero. The run directory must be new. It receives a copy of the YAML
+and an atomically updated `model.bin` with weights only. A warm start resets optimizer and race
+state. This trainer uses a different optimizer and sampling schedule from the original runs.
+
+The YAML has three sections. In `sim`, `tier` is 0, 1 or 2, `courses` is a comma-separated list
+of numeric course IDs, and `frames` caps a race. `policy` sets network shape. Each training update
+collects `races × drivers × horizon` decisions, then reuses the batch for `epochs` passes.
+Scoring runs each listed course once with greedy actions and no augmentation. It records actions,
+48 raw state words per kart per frame and the additional GP race fields. Replay checks these
+fields at every step and fails on divergence, truncation or trailing data. Finishing a replay
+exactly says nothing about whether the driver finished a race. Check `player0_finish` and
+`finishers` in the score output.
+
+### Live checks
+
+```bash
+$bs gate --dolphin
+$bs dolphin --cup mushroom --weights out/run/model.bin --det --dry-run
+$bs replay configs/luigi.yaml out/run/race.rec --dolphin --dry-run
+```
+
+The live gate adds a headless check of the actual Mushroom Cup starting grid and race settings.
+The second command drives from fresh observations against 11 retail CPUs. The last command
+checks the simulator recording first and sends only the recorded player-zero controls to Dolphin.
+It supports the Luigi Circuit GP configuration. Opponents and item outcomes can change, so a
+fixed input recording can go off course. Use the live policy for driving demonstrations.
+Replace `--dry-run` with `--out-full race.mp4` to render with Vulkan on an available adapter.
+The Dolphin adapter uses uv and NumPy. See the requirements below.
+
+### Historical results
+
+These results come from earlier training runs with the original PufferLib environment:
 
 - Trained on solo Time Trials, a policy entered a live 12-player 150cc Star Cup race on Daisy Circuit, a course it
   never trained on: 2nd of 12 in 2'10"048 (Null backend), and 6th of 12 in 2'04"658 on a Vulkan run in which it led
@@ -145,8 +208,8 @@ They need things this repo cannot ship, each named by an environment variable:
 | `MKW_DISC_DIR` | your disc's `DATA/files` |
 | `MKW_TEMPLATE_DIR` | a Dolphin user directory (config, NAND, a pipe-input GameCube pad) |
 | `MKW_SAVE_UNLOCK` | a save directory with an unlocked `rksys.dat` |
-| `MKW_RECOMP_DIR`, `MKW_DEMO_BOOT` | a headless build of the game used to pre-check menu routes |
-| `MKW_POLICY_ROOT`, `MKW_OBS_LIB`, `MKW_OBS_LIB_GP12` | the PufferLib tree and its 248-dim / 290-dim observation libraries (policy demos only; `dolphin_gp_150cc.py` auto-detects 248/5-btn, 290/5-btn, and 290/6-btn checkpoints) |
+| `MKW_RECOMP_DIR`, `MKW_DEMO_BOOT` | a headless build for legacy menu checks. The Grand Prix CLI drives menus directly and checks race settings in Dolphin. |
+| `MKW_POLICY_ROOT`, `MKW_OBS_LIB`, `MKW_OBS_LIB_GP12` | optional legacy overrides for individual scripts. The CLI uses `out/lib/libblueshell.so` and local NumPy inference. |
 | `MKW_VULKAN_DENY` | Vulkan adapters never to use, e.g. `0,3` (optional) |
 
 A script stops with the variable's name and this section's title when one it needs is missing.
@@ -160,7 +223,8 @@ drift, boosts and tricks (`move.c`), race state, checkpoints, items and course o
 collisions, slipstream and items (`race12.c`, `test_race12.c`), asset loading (`assets.c`, `arc.c`) and the verifier
 (`verify.c`). `cuda/` the GPU build of the same sources (`mkw_cuda.cu`), the parity and throughput bench
 (`mkw_bench.cu`), the search engine (`mkw_search.cu`) and the 12-player GPU runner (`race12_cuda.cu`). `tools/demos/`
-the live Dolphin scripts.
+the live Dolphin scripts. `rl/` contains the shared observation library, native trainer, scoring and
+replay code. `configs/` holds YAML examples. `out/` holds local assets, executables and run outputs.
 
 Every engine function is `MK_HD` (host and device), so `src/` compiles under both `gcc -O3 -ffp-contract=off` and
 `nvcc --fmad=false`. The CUDA Makefile generates device copies of `src/*.c` that differ only in `__noinline__` hints

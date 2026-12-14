@@ -13,7 +13,9 @@ R12_OBJS := build/race12.o build/test_race12.o
 
 .PHONY: all verify test test_race12 cuda bench search ptx-audit clean check_kcl_osc
 
-all: verify test_race12
+all: verify test_race12 out/bin/blueshell
+
+include rl/runtime.mk
 
 build:
 	@mkdir -p build
@@ -51,5 +53,5 @@ ptx-audit:
 	$(MAKE) -C cuda ptx_audit
 
 clean:
-	rm -rf build verify test_race12
+	rm -rf build verify test_race12 out/bin out/lib
 	$(MAKE) -C cuda clean

@@ -1,0 +1,14 @@
+sim:
+  tier: 0
+  courses: "8,1,2,4"
+  frames: 13200
+  mirror: 1
+policy:
+  hidden: 512
+  layers: 2
+  buttons: 5
+train:
+  races: 32
+  threads: 8
+  horizon: 64
+  updates: 20

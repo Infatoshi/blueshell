@@ -69,6 +69,7 @@ def main():
     ap.add_argument("--adapter", type=int, default=1, choices=[1, 2])
     ap.add_argument("--dry-run", action="store_true", help="Null backend (no GPU, no video)")
     ap.add_argument("--boot-only", action="store_true")
+    ap.add_argument("--direct", action="store_true", help="drive Dolphin menus without a separate recompile")
     ap.add_argument("--name", default=None)
     args = ap.parse_args()
 
@@ -85,27 +86,38 @@ def main():
           f"vehicle={M.VEHICLES[veh]}({veh}) drift={'auto' if auto else 'manual'}", flush=True)
 
     rksys = M.allcups_rksys()
-    b = M.boot_route(name, M.gp_route(ch, veh, auto, cup, engine), rksys, secs=40)
-    print(f"[route] boot_pgo4 {b['elapsed']:.1f}s, {len(b['sched'])} pad transitions, race 1 szs={b['szs'][:1]}",
-          flush=True)
-    for ln in b["race"]:
-        if ln.startswith("[race] xfb") or "countdown start" in ln:
-            print(f"[route]   {ln}", flush=True)
-    print(f"[route] {M.describe_rc(b['rc'])}", flush=True)
-    rc = b["rc"]
-    ok = (rc is not None and rc["mode"] == 0 and rc["engine"] == engine and len(rc["players"]) == 12
-          and rc["players"][0]["type"] == "local" and rc["players"][0]["character"] == ch
-          and rc["players"][0]["vehicle"] == veh and all(p["type"] == "cpu" for p in rc["players"][1:])
-          and M.COURSE_BY_ID.get(rc["course"]) == M.COURSES[cup * 4][0])
-    shutil.rmtree(b["dir"], ignore_errors=True)
-    if not ok:
-        raise SystemExit("[route] FAIL: expected a 12-player Grand Prix (1 local + 11 CPU) on race 1 of the cup")
-    print(f"[route] PASS: {args.engine} Grand Prix race 1 ({M.COURSES[cup * 4][0]}) with 12 racers "
-          f"(player 0 local + 11 CPU)", flush=True)
-    if args.boot_only:
-        return
+    if args.direct:
+        # Field numbers include the safety screen, license and main menu transitions.
+        schedule = [(620, M.A, 0, 0), (623, 0, 0, 0), (860, M.A, 0, 0), (863, 0, 0, 0)]
+        for line in M.gp_route(ch, veh, auto, cup, engine).splitlines():
+            start, duration, key = line.split()
+            start = {1: 980, 240: 1100, 360: 1500, 480: 1850}.get(int(start), int(start) + 1400)
+            schedule.extend([(int(start), getattr(M, key), 0, 0),
+                             (int(start) + int(duration), 0, 0, 0)])
+        b = {"sched": schedule}
+        rc = {"course": M.COURSES[cup * 4][1]}
+    else:
+        b = M.boot_route(name, M.gp_route(ch, veh, auto, cup, engine), rksys, secs=40)
+        print(f"[route] boot_pgo4 {b['elapsed']:.1f}s, {len(b['sched'])} pad transitions, race 1 szs={b['szs'][:1]}",
+              flush=True)
+        for ln in b["race"]:
+            if ln.startswith("[race] xfb") or "countdown start" in ln:
+                print(f"[route]   {ln}", flush=True)
+        print(f"[route] {M.describe_rc(b['rc'])}", flush=True)
+        rc = b["rc"]
+        ok = (rc is not None and rc["mode"] == 0 and rc["engine"] == engine and len(rc["players"]) == 12
+              and rc["players"][0]["type"] == "local" and rc["players"][0]["character"] == ch
+              and rc["players"][0]["vehicle"] == veh and all(p["type"] == "cpu" for p in rc["players"][1:])
+              and M.COURSE_BY_ID.get(rc["course"]) == M.COURSES[cup * 4][0])
+        shutil.rmtree(b["dir"], ignore_errors=True)
+        if not ok:
+            raise SystemExit("[route] FAIL: expected a 12-player Grand Prix (1 local + 11 CPU) on race 1 of the cup")
+        print(f"[route] PASS: {args.engine} Grand Prix race 1 ({M.COURSES[cup * 4][0]}) with 12 racers "
+              f"(player 0 local + 11 CPU)", flush=True)
+        if args.boot_only:
+            return
 
-    backend = "Null" if args.dry_run else "Vulkan"
+    backend = "Null" if args.dry_run or args.boot_only else "Vulkan"
     dump = not args.dry_run and bool(args.out_full)
     post_finish = args.post_finish if args.post_finish is not None else (30 if args.dry_run else 180)
     first_szs = M.COURSE_BY_ID[rc["course"]]
@@ -123,7 +135,7 @@ def main():
             print(f"[policy] action_pad == mkw_pad.h on all {n_act} actions ({driver.n_buttons} buttons"
                   f"{', 5 = A+R+L 0x%04x' % M.action_pad(7, 7, 5, 0)[0] if driver.n_buttons == 6 else ''})",
                   flush=True)
-    else:
+    elif args.tape:
         _, pads = M.read_tape(args.tape)
     run_root = f"{M.CACHE}/mkw_demo_{name}"
     dol = M.DolphinRunner(run_root, rksys, backend=backend, adapter=args.adapter, dump_xfb=dump)
@@ -154,6 +166,14 @@ def main():
                 szs = M.COURSE_BY_ID.get(vals[M.F["rc_course"]], "?")
                 n_players = sum(1 for k in range(12) if vals[M.F[f"rc_type{k}"]] != 5)
                 types = [M.PLAYER_TYPE.get(vals[M.F[f"rc_type{k}"]], "?") for k in range(12)]
+                if args.direct and race_no == 1:
+                    actual = tuple(vals[M.F["rc_" + k]] for k in ("mode", "engine", "character", "vehicle", "course"))
+                    expected = (0, engine, ch, veh, rc["course"])
+                    if actual != expected or types.count("cpu") != 11 or types[0] != "local":
+                        raise SystemExit(f"wrong live race: {actual} vs {expected}, {types}")
+                    print(f"[route] PASS live Dolphin {szs} 12 racers", flush=True)
+                    if args.boot_only:
+                        return
                 pruned = dol.prune_pngs(keep_last=0) if dump else 0
                 print(f"[race {race_no}] countdown field={race_start} course={szs} "
                       f"mode={M.GAME_MODE.get(vals[M.F['rc_mode']])} engine={M.ENGINE.get(vals[M.F['rc_engine']])} "
@@ -163,7 +183,7 @@ def main():
                 if driver:
                     driver.bridge.switch(szs)
                     driver.reset()
-                    hs = float(sum(x.abs().sum() for x in driver.h))
+                    hs = float(sum(abs(x).sum() for x in driver.h))
                     gp = (f" gp12 draft={driver.bridge.draft} item_boxes={driver.bridge.n_boxes}"
                           if driver.gp12 else "")
                     print(f"[policy] reset for race {race_no}: obs course={driver.bridge.szs} "
@@ -275,6 +295,8 @@ def main():
             dol.go(*pad)
     finally:
         dol.close()
+        if args.boot_only:
+            shutil.rmtree(run_root, ignore_errors=True)
         if driver:
             driver.close()
     print(f"[dolphin] {dol.frame} fields in {time.time() - t0:.1f}s", flush=True)
@@ -287,6 +309,8 @@ def main():
     if results:
         print(f"[cup] {args.cup} {args.engine}: {cup_pts} points after {len(results)} race(s)", flush=True)
     shutil.rmtree(run_root, ignore_errors=True)
+    if len(results) != args.races:
+        raise SystemExit("Dolphin did not complete the requested evaluation")
 
 
 def encode_race(dol, out, race_no, n_races):

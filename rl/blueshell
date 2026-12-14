@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+export MKW_DISC_DIR=${MKW_DISC_DIR:-$root/out/data/files}
+if [[ ! -d $MKW_DISC_DIR && $MKW_DISC_DIR == "$root/out/data/files" ]]; then
+    export MKW_DISC_DIR=$root/data/files
+fi
+export MKW_SAMPLES_DIR=${MKW_SAMPLES_DIR:-$root/samples}
+export MKW_ORACLE_DIR=${MKW_ORACLE_DIR:-$root/oracle}
+case ${1:-help} in
+setup)
+    [[ $# == 3 && ( $2 == --iso || $2 == --files ) ]] || { echo 'expected setup --iso IMAGE or --files DIR' >&2; exit 2; }
+    source=$(realpath -e "$3")
+    cd "$root"
+    if [[ -e out/data ]]; then
+        if [[ -f out/data/source && $(<out/data/source) == "$2 $source" && -s out/data/files/Race/Course/beginner_course.szs ]]; then
+            echo "Already configured for $source"; exit 0
+        fi
+        echo 'out/data already exists. Move it aside before switching sources.' >&2; exit 1
+    fi
+    stage=$(mktemp -d out/.setup.XXXXXXXX)
+    trap 'rm -rf -- "$stage"' EXIT
+    if [[ $2 == --iso ]]; then
+        if [[ -x out/deps/usr/bin/wit ]]; then
+            export PATH="$root/out/deps/usr/bin:$PATH"
+            export LD_LIBRARY_PATH="$root/out/deps/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+        fi
+        command -v wit >/dev/null || { echo 'Install wit or use --files' >&2; exit 1; }
+        wit extract --psel data --pmode none "$source" "$stage/disc"
+        ln -s disc/files "$stage/files"
+        ln -s "$source" "$stage/image.${source##*.}"
+    else
+        ln -s "$source" "$stage/files"
+    fi
+    [[ -s $stage/files/Race/Course/beginner_course.szs ]] || { echo 'missing course assets' >&2; exit 1; }
+    echo "$2 $source" > "$stage/source"
+    mv -T "$stage" out/data
+    echo "Assets ready in $root/out/data/files"
+    ;;
+gate)
+    [[ $# == 1 || ( $# == 2 && $2 == --dolphin ) ]] || exit 2
+    cd "$root"
+    ./verify --all
+    ./test_race12
+    if [[ $# == 2 ]]; then
+        "$root/out/bin/blueshell" dolphin --cup mushroom --boot-only
+    fi
+    ;;
+replay)
+    if [[ ${4:-} == --dolphin ]]; then
+        tape=$(mktemp)
+        trap 'rm -f -- "$tape"' EXIT
+        "$root/out/bin/driver" replay "$2" "$3" "$tape"
+        shift 4
+        "$root/out/bin/blueshell" dolphin --cup mushroom --tape "$tape" "$@"
+    else
+        [[ $# == 3 ]] || exit 2
+        exec "$root/out/bin/driver" "$@"
+    fi
+    ;;
+train|score)
+    exec "$root/out/bin/driver" "$@"
+    ;;
+dolphin)
+    shift
+    d=$root/data/dolphin
+    export MKW_TEMPLATE_DIR=${MKW_TEMPLATE_DIR:-$d/template}
+    export MKW_SAVE_UNLOCK=${MKW_SAVE_UNLOCK:-$d/save_unlock}
+    export MKW_DOLPHIN_BIN=${MKW_DOLPHIN_BIN:-$root/../dolphin-build/build/Binaries/dolphin-emu-nogui}
+    export MKW_OBS_LIB=$root/out/lib/libblueshell.so MKW_OBS_LIB_GP12=$root/out/lib/libblueshell.so
+    for image in "$root"/out/data/image.* "$d"/RMCE01.wbfs; do
+        if [[ -f $image ]]; then export MKW_WBFS=${MKW_WBFS:-$image}; break; fi
+    done
+    unset MKW_POLICY_ROOT
+    export OPENBLAS_NUM_THREADS=1
+    exec uv run --no-project --with numpy python "$root/tools/demos/dolphin_gp_150cc.py" --direct "$@"
+    ;;
+help|--help|-h)
+    echo 'blueshell setup --iso IMAGE | --files DIR
+blueshell gate [--dolphin]
+blueshell train CONFIG RUN_DIR [INITIAL.bin]
+blueshell score CONFIG MODEL.bin OUTPUT.rec
+blueshell replay CONFIG INPUT.rec [--dolphin --dry-run]
+blueshell dolphin --cup mushroom --weights MODEL.bin --dry-run'
+    ;;
+*) echo "unknown command $1" >&2; exit 2;;
+esac

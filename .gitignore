@@ -24,3 +24,6 @@ results/
 # python
 __pycache__/
 *.pyc
+
+/out/
+*.rec

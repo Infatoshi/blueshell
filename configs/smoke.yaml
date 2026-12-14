@@ -1,0 +1,16 @@
+sim:
+  tier: 2
+  courses: 8
+  frames: 360
+  chaos: 0.1
+  mirror: 1
+policy:
+  hidden: 512
+  layers: 2
+  buttons: 6
+train:
+  races: 2
+  threads: 2
+  updates: 2
+  horizon: 32
+  lr: 0.00001

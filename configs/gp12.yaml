@@ -1,0 +1,27 @@
+# Tier 2 self-play. Use a 290-input six-button checkpoint or start from scratch.
+sim:
+  tier: 2
+  courses: "8,1,2,4,0,5,6,7,11,3,14,10,12,16,20,27,31,18,21,30,29,17,24,22,19,28"
+  driver: 22
+  vehicle: 23
+  drift: 0
+  frames: 13200
+  tail: 900
+  mirror: 1
+  chaos: 0.10
+policy:
+  hidden: 512
+  layers: 2
+  buttons: 6
+train:
+  races: 26
+  threads: 13
+  seed: 101
+  updates: 20
+  horizon: 64
+  epochs: 2
+  lr: 0.0003
+  gamma: 0.998
+  lambda: 0.95
+  clip: 0.2
+  entropy: 0.003
